@@ -1,0 +1,936 @@
+From 28e84e9e919b3b5b92981505e28e039b853d6de5 Mon Sep 17 00:00:00 2001
+From: aurasuisui <aurasuisui@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:38:23 +0800
+Subject: [PATCH] socket::udp: add dynamically budgeted receive queue for
+ per-socket SO_RCVBUF
+
+Introduce DynamicRxBuffer and RxBuffer enum inside smoltcp::socket::udp::Socket
+while keeping Socket::new 100% backward compatible.
+
+- Add Socket::new_budgeted(rx_limit, per_packet_overhead, tx_buffer) under
+  #[cfg(feature = "alloc")].
+- Add Socket::set_rx_buffer_budget, rx_buffer_budget, rx_buffer_used, and
+  recv_with.
+- Account each queued datagram as payload.len() + per_packet_overhead, admit a
+  single datagram on an empty queue (matching Linux empty-queue semantics), and
+  use fallible try_reserve_exact / try_reserve(1) allocations.
+- Keep queued packets intact on budget shrink, reject over-quota arrivals
+  without waking rx_waker, immediately free Vec<u8> payload on recv_with, and
+  shrink VecDeque backing with hysteresis down to 0 on empty/close.
+---
+ src/socket/udp.rs | 842 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 826 insertions(+), 16 deletions(-)
+
+diff --git a/src/socket/udp.rs b/src/socket/udp.rs
+index 15ab5c9..5092e84 100644
+--- a/src/socket/udp.rs
++++ b/src/socket/udp.rs
+@@ -1,3 +1,5 @@
++#[cfg(feature = "alloc")]
++use alloc::{collections::VecDeque, vec::Vec};
+ use core::cmp::min;
+ #[cfg(feature = "async")]
+ use core::task::Waker;
+@@ -112,6 +114,270 @@ impl core::fmt::Display for RecvError {
+ #[cfg(feature = "std")]
+ impl std::error::Error for RecvError {}
+ 
++#[cfg(feature = "alloc")]
++#[derive(Debug)]
++struct QueuedPacket {
++    meta: UdpMetadata,
++    payload: Vec<u8>,
++}
++
++#[cfg(feature = "alloc")]
++#[derive(Debug)]
++struct DynamicRxBuffer {
++    queue: VecDeque<QueuedPacket>,
++    used_bytes: usize,
++    payload_bytes: usize,
++    limit_bytes: usize,
++    per_packet_overhead: usize,
++    last_recv: Option<QueuedPacket>,
++}
++
++#[cfg(feature = "alloc")]
++impl DynamicRxBuffer {
++    fn new(limit_bytes: usize, per_packet_overhead: usize) -> Self {
++        Self {
++            queue: VecDeque::new(),
++            used_bytes: 0,
++            payload_bytes: 0,
++            limit_bytes,
++            per_packet_overhead,
++            last_recv: None,
++        }
++    }
++
++    #[inline]
++    fn packet_cost(&self, payload_len: usize) -> usize {
++        payload_len.saturating_add(self.per_packet_overhead)
++    }
++
++    #[inline]
++    fn is_empty(&self) -> bool {
++        self.queue.is_empty()
++    }
++
++    #[inline]
++    fn packet_capacity(&self) -> usize {
++        self.limit_bytes
++            .checked_div(self.per_packet_overhead)
++            .map_or(usize::MAX, |n| n.max(1))
++    }
++
++    #[inline]
++    fn payload_capacity(&self) -> usize {
++        self.limit_bytes
++    }
++
++    #[inline]
++    fn payload_bytes_count(&self) -> usize {
++        self.payload_bytes
++    }
++
++    #[inline]
++    fn budget_bytes(&self) -> usize {
++        self.limit_bytes
++    }
++
++    #[inline]
++    fn used_bytes(&self) -> usize {
++        self.used_bytes
++    }
++
++    fn set_limit(&mut self, limit: usize) {
++        self.limit_bytes = limit;
++        self.last_recv = None;
++        if self.queue.is_empty() {
++            self.maybe_shrink_queue_backing();
++        }
++    }
++
++    fn enqueue(&mut self, payload: &[u8], meta: UdpMetadata) -> Result<(), ()> {
++        self.last_recv = None;
++        let cost = self.packet_cost(payload.len());
++        if !self.queue.is_empty()
++            && self
++                .used_bytes
++                .checked_add(cost)
++                .is_none_or(|next| next > self.limit_bytes)
++        {
++            return Err(());
++        }
++
++        let mut buf = Vec::new();
++        buf.try_reserve_exact(payload.len()).map_err(|_| ())?;
++        buf.extend_from_slice(payload);
++        self.queue.try_reserve(1).map_err(|_| ())?;
++
++        self.queue.push_back(QueuedPacket { meta, payload: buf });
++        self.used_bytes = self.used_bytes.saturating_add(cost);
++        self.payload_bytes = self.payload_bytes.saturating_add(payload.len());
++        Ok(())
++    }
++
++    fn pop_front(&mut self) -> Option<QueuedPacket> {
++        self.last_recv = None;
++        let packet = self.queue.pop_front()?;
++        let cost = self.packet_cost(packet.payload.len());
++        self.used_bytes = self.used_bytes.saturating_sub(cost);
++        self.payload_bytes = self.payload_bytes.saturating_sub(packet.payload.len());
++        self.maybe_shrink_queue_backing();
++        Some(packet)
++    }
++
++    fn dequeue_ref(&mut self) -> Option<(UdpMetadata, &[u8])> {
++        let packet = self.pop_front()?;
++        let meta = packet.meta;
++        let stored = self.last_recv.insert(packet);
++        Some((meta, stored.payload.as_slice()))
++    }
++
++    fn peek(&mut self) -> Option<(&UdpMetadata, &[u8])> {
++        self.last_recv = None;
++        self.queue
++            .front()
++            .map(|packet| (&packet.meta, packet.payload.as_slice()))
++    }
++
++    fn reset(&mut self) {
++        self.queue.clear();
++        self.used_bytes = 0;
++        self.payload_bytes = 0;
++        self.last_recv = None;
++        self.maybe_shrink_queue_backing();
++    }
++
++    fn maybe_shrink_queue_backing(&mut self) {
++        if self.queue.is_empty() {
++            if self.queue.capacity() > 0 {
++                self.queue.shrink_to_fit();
++            }
++        } else if self.queue.capacity() > 64
++            && self.queue.len().saturating_mul(4) <= self.queue.capacity()
++        {
++            self.queue
++                .shrink_to(self.queue.len().saturating_mul(2).max(16));
++        }
++    }
++
++    #[cfg(test)]
++    fn queue_capacity(&self) -> usize {
++        self.queue.capacity()
++    }
++}
++
++#[derive(Debug)]
++enum RxBuffer<'a> {
++    Ring(PacketBuffer<'a>),
++    #[cfg(feature = "alloc")]
++    Dynamic(DynamicRxBuffer),
++}
++
++impl<'a> RxBuffer<'a> {
++    #[inline]
++    fn is_empty(&self) -> bool {
++        match self {
++            RxBuffer::Ring(buf) => buf.is_empty(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.is_empty(),
++        }
++    }
++
++    #[inline]
++    fn packet_capacity(&self) -> usize {
++        match self {
++            RxBuffer::Ring(buf) => buf.packet_capacity(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.packet_capacity(),
++        }
++    }
++
++    #[inline]
++    fn payload_capacity(&self) -> usize {
++        match self {
++            RxBuffer::Ring(buf) => buf.payload_capacity(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.payload_capacity(),
++        }
++    }
++
++    #[inline]
++    fn payload_bytes_count(&self) -> usize {
++        match self {
++            RxBuffer::Ring(buf) => buf.payload_bytes_count(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.payload_bytes_count(),
++        }
++    }
++
++    #[inline]
++    fn budget_bytes(&self) -> usize {
++        match self {
++            RxBuffer::Ring(buf) => buf.payload_capacity(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.budget_bytes(),
++        }
++    }
++
++    #[inline]
++    fn used_bytes(&self) -> usize {
++        match self {
++            RxBuffer::Ring(buf) => buf.payload_bytes_count(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.used_bytes(),
++        }
++    }
++
++    fn set_budget_bytes(&mut self, limit: usize) {
++        match self {
++            RxBuffer::Ring(_) => {
++                let _ = limit;
++            }
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.set_limit(limit),
++        }
++    }
++
++    fn enqueue_slice(&mut self, payload: &[u8], meta: UdpMetadata) -> Result<(), ()> {
++        match self {
++            RxBuffer::Ring(buf) => match buf.enqueue(payload.len(), meta) {
++                Ok(dst) => {
++                    dst.copy_from_slice(payload);
++                    Ok(())
++                }
++                Err(_) => Err(()),
++            },
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.enqueue(payload, meta),
++        }
++    }
++
++    fn dequeue(&mut self) -> Result<(UdpMetadata, &[u8]), Empty> {
++        match self {
++            RxBuffer::Ring(buf) => {
++                let (meta, payload) = buf.dequeue()?;
++                Ok((meta, payload))
++            }
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.dequeue_ref().ok_or(Empty),
++        }
++    }
++
++    fn peek(&mut self) -> Result<(&UdpMetadata, &[u8]), Empty> {
++        match self {
++            RxBuffer::Ring(buf) => buf.peek(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.peek().ok_or(Empty),
++        }
++    }
++
++    fn reset(&mut self) {
++        match self {
++            RxBuffer::Ring(buf) => buf.reset(),
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => buf.reset(),
++        }
++    }
++}
++
+ /// A User Datagram Protocol socket.
+ ///
+ /// A UDP socket is bound to a specific endpoint, and owns transmit and receive
+@@ -119,7 +385,7 @@ impl std::error::Error for RecvError {}
+ #[derive(Debug)]
+ pub struct Socket<'a> {
+     endpoint: IpListenEndpoint,
+-    rx_buffer: PacketBuffer<'a>,
++    rx_buffer: RxBuffer<'a>,
+     tx_buffer: PacketBuffer<'a>,
+     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
+     hop_limit: Option<u8>,
+@@ -138,7 +404,7 @@ impl<'a> Socket<'a> {
+     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
+         Socket {
+             endpoint: IpListenEndpoint::default(),
+-            rx_buffer,
++            rx_buffer: RxBuffer::Ring(rx_buffer),
+             tx_buffer,
+             hop_limit: None,
+             #[cfg(feature = "multicast")]
+@@ -152,6 +418,65 @@ impl<'a> Socket<'a> {
+         }
+     }
+ 
++    /// Create a UDP socket with a dynamically budgeted receive queue.
++    ///
++    /// Packets are allocated on demand up to `rx_limit` accounted bytes, where
++    /// each queued packet is charged `payload.len() + per_packet_overhead`.
++    #[cfg(feature = "alloc")]
++    pub fn new_budgeted(
++        rx_limit: usize,
++        per_packet_overhead: usize,
++        tx_buffer: PacketBuffer<'a>,
++    ) -> Self {
++        Socket {
++            endpoint: IpListenEndpoint::default(),
++            rx_buffer: RxBuffer::Dynamic(DynamicRxBuffer::new(rx_limit, per_packet_overhead)),
++            tx_buffer,
++            hop_limit: None,
++            #[cfg(feature = "multicast")]
++            multicast_hop_limit: 1,
++            #[cfg(feature = "multicast")]
++            multicast_loop: true,
++            #[cfg(feature = "async")]
++            rx_waker: WakerRegistration::new(),
++            #[cfg(feature = "async")]
++            tx_waker: WakerRegistration::new(),
++        }
++    }
++
++    /// Update the receive buffer byte budget in O(1) without discarding queued packets.
++    ///
++    /// For fixed ring-buffered sockets created via [`Socket::new`], this is a no-op.
++    pub fn set_rx_buffer_budget(&mut self, limit: usize) {
++        self.rx_buffer.set_budget_bytes(limit);
++    }
++
++    /// Return the configured receive buffer byte budget.
++    ///
++    /// For fixed ring-buffered sockets created via [`Socket::new`], returns the
++    /// payload ring capacity.
++    #[inline]
++    pub fn rx_buffer_budget(&self) -> usize {
++        self.rx_buffer.budget_bytes()
++    }
++
++    /// Return the currently accounted bytes used in the receive buffer.
++    ///
++    /// For dynamically budgeted sockets this includes per-packet overhead; for
++    /// ring-buffered sockets this returns queued payload bytes.
++    #[inline]
++    pub fn rx_buffer_used(&self) -> usize {
++        self.rx_buffer.used_bytes()
++    }
++
++    #[cfg(all(test, feature = "alloc"))]
++    fn rx_queue_capacity(&self) -> usize {
++        match &self.rx_buffer {
++            RxBuffer::Ring(buf) => buf.packet_capacity(),
++            RxBuffer::Dynamic(buf) => buf.queue_capacity(),
++        }
++    }
++
+     /// Register a waker for receive operations.
+     ///
+     /// The waker is woken on state changes that might affect the return value
+@@ -424,6 +749,44 @@ impl<'a> Socket<'a> {
+         Ok(())
+     }
+ 
++    /// Dequeue a packet received from a remote endpoint, pass its payload slice
++    /// and metadata to `f`, and immediately drop any heap-backed payload before
++    /// returning.
++    ///
++    /// This function returns `Err(RecvError::Exhausted)` if the receive buffer is empty.
++    pub fn recv_with<F, R>(&mut self, f: F) -> Result<R, RecvError>
++    where
++        F: FnOnce(&[u8], UdpMetadata) -> R,
++    {
++        let endpoint = self.endpoint;
++        match &mut self.rx_buffer {
++            RxBuffer::Ring(buf) => {
++                let (remote_endpoint, payload_buf) =
++                    buf.dequeue().map_err(|_| RecvError::Exhausted)?;
++                net_trace!(
++                    "udp:{}:{}: receive {} buffered octets",
++                    endpoint,
++                    remote_endpoint.endpoint,
++                    payload_buf.len()
++                );
++                Ok(f(payload_buf, remote_endpoint))
++            }
++            #[cfg(feature = "alloc")]
++            RxBuffer::Dynamic(buf) => {
++                let packet = buf.pop_front().ok_or(RecvError::Exhausted)?;
++                net_trace!(
++                    "udp:{}:{}: receive {} buffered octets",
++                    endpoint,
++                    packet.meta.endpoint,
++                    packet.payload.len()
++                );
++                let result = f(&packet.payload, packet.meta);
++                drop(packet);
++                Ok(result)
++            }
++        }
++    }
++
+     /// Dequeue a packet received from a remote endpoint, and return the endpoint as well
+     /// as a pointer to the payload.
+     ///
+@@ -449,15 +812,15 @@ impl<'a> Socket<'a> {
+     ///
+     /// See also [recv](#method.recv).
+     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<(usize, UdpMetadata), RecvError> {
+-        let (buffer, endpoint) = self.recv().map_err(|_| RecvError::Exhausted)?;
+-
+-        if data.len() < buffer.len() {
+-            return Err(RecvError::Truncated);
+-        }
++        self.recv_with(|buffer, endpoint| {
++            if data.len() < buffer.len() {
++                return Err(RecvError::Truncated);
++            }
+ 
+-        let length = min(data.len(), buffer.len());
+-        data[..length].copy_from_slice(&buffer[..length]);
+-        Ok((length, endpoint))
++            let length = min(data.len(), buffer.len());
++            data[..length].copy_from_slice(&buffer[..length]);
++            Ok((length, endpoint))
++        })?
+     }
+ 
+     /// Peek at a packet received from a remote endpoint, and return the endpoint as well
+@@ -569,17 +932,17 @@ impl<'a> Socket<'a> {
+             meta,
+         };
+ 
+-        match self.rx_buffer.enqueue(size, metadata) {
+-            Ok(buf) => buf.copy_from_slice(payload),
+-            Err(_) => net_trace!(
++        match self.rx_buffer.enqueue_slice(payload, metadata) {
++            Ok(()) => {
++                #[cfg(feature = "async")]
++                self.rx_waker.wake();
++            }
++            Err(()) => net_trace!(
+                 "udp:{}:{}: buffer full, dropped incoming packet",
+                 self.endpoint,
+                 remote_endpoint
+             ),
+         }
+-
+-        #[cfg(feature = "async")]
+-        self.rx_waker.wake();
+     }
+ 
+     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+@@ -1160,4 +1523,451 @@ mod test {
+         socket.close();
+         assert!(!socket.is_open());
+     }
++
++    fn enabled_test_media() -> Vec<Medium> {
++        vec![
++            #[cfg(feature = "medium-ip")]
++            Medium::Ip,
++            #[cfg(feature = "medium-ethernet")]
++            Medium::Ethernet,
++            #[cfg(feature = "medium-ieee802154")]
++            Medium::Ieee802154,
++        ]
++    }
++
++    #[test]
++    fn test_ring_recv_with_and_budget_compat() {
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++
++            let mut socket = socket(buffer(2), buffer(0));
++            assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
++
++            assert_eq!(socket.rx_buffer_budget(), 32);
++            assert_eq!(socket.rx_buffer_used(), 0);
++            // set_rx_buffer_budget is a no-op on Ring sockets.
++            socket.set_rx_buffer_budget(1024);
++            assert_eq!(socket.rx_buffer_budget(), 32);
++
++            socket.process(
++                cx,
++                PacketMeta::default(),
++                &REMOTE_IP_REPR,
++                &REMOTE_UDP_REPR,
++                PAYLOAD,
++            );
++            assert_eq!(socket.rx_buffer_used(), PAYLOAD.len());
++            assert_eq!(socket.recv_queue(), PAYLOAD.len());
++
++            let got = socket
++                .recv_with(|data, meta| (data.to_vec(), meta))
++                .unwrap();
++            assert_eq!(got.0, PAYLOAD);
++            assert_eq!(got.1, remote_metadata_with_local());
++            assert_eq!(socket.rx_buffer_used(), 0);
++            assert_eq!(socket.recv_with(|_, _| ()), Err(RecvError::Exhausted));
++        }
++    }
++
++    #[cfg(feature = "alloc")]
++    fn remote_ip_repr_with_len(payload_len: usize) -> IpRepr {
++        IpReprIpvX(IpvXRepr {
++            src_addr: REMOTE_ADDR,
++            dst_addr: LOCAL_ADDR,
++            next_header: IpProtocol::Udp,
++            payload_len: 8 + payload_len,
++            hop_limit: 64,
++        })
++    }
++
++    #[cfg(feature = "alloc")]
++    fn numbered_payload(seq: u32, len: usize) -> Vec<u8> {
++        let mut buf = vec![0u8; len];
++        if len >= 4 {
++            buf[..4].copy_from_slice(&seq.to_be_bytes());
++        }
++        for (idx, byte) in buf.iter_mut().enumerate().skip(4) {
++            *byte = ((seq as usize).wrapping_add(idx) & 0xff) as u8;
++        }
++        buf
++    }
++
++    #[cfg(feature = "alloc")]
++    #[test]
++    fn test_dynamic_rx_budget_accounting_across_packet_sizes() {
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++            const OVERHEAD: usize = 512;
++
++            // 0 B packets: cost = 512 B, limit = 16384 -> 32 packets max.
++            let mut sock_zero = Socket::new_budgeted(16384, OVERHEAD, buffer(0));
++            assert_eq!(sock_zero.bind(LOCAL_PORT), Ok(()));
++            assert_eq!(sock_zero.rx_buffer_budget(), 16384);
++            assert_eq!(sock_zero.rx_buffer_used(), 0);
++            assert_eq!(sock_zero.rx_queue_capacity(), 0);
++            let ip_zero = remote_ip_repr_with_len(0);
++            for _ in 0..100 {
++                sock_zero.process(cx, PacketMeta::default(), &ip_zero, &REMOTE_UDP_REPR, &[]);
++            }
++            assert_eq!(sock_zero.rx_buffer_used(), 32 * OVERHEAD);
++            assert_eq!(sock_zero.recv_queue(), 0);
++            let mut zero_count = 0usize;
++            while let Ok(len) = sock_zero.recv_with(|data, meta| {
++                assert_eq!(meta, remote_metadata_with_local());
++                data.len()
++            }) {
++                assert_eq!(len, 0);
++                zero_count += 1;
++            }
++            assert_eq!(zero_count, 32);
++            assert_eq!(sock_zero.rx_buffer_used(), 0);
++            assert_eq!(sock_zero.rx_queue_capacity(), 0);
++
++            // 128 B packets: cost = 640 B.
++            // 8 KiB tier (16384 B) -> 25 packets; 128 KiB tier (262144 B) -> 409 packets (> 256 old slot cap).
++            let mut sock_128_small = Socket::new_budgeted(16384, OVERHEAD, buffer(0));
++            assert_eq!(sock_128_small.bind(LOCAL_PORT), Ok(()));
++            let ip_128 = remote_ip_repr_with_len(128);
++            for seq in 0..100u32 {
++                let p = numbered_payload(seq, 128);
++                sock_128_small.process(cx, PacketMeta::default(), &ip_128, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock_128_small.rx_buffer_used(), 25 * (128 + OVERHEAD));
++            assert_eq!(sock_128_small.recv_queue(), 25 * 128);
++
++            let mut sock_128_large = Socket::new_budgeted(262144, OVERHEAD, buffer(0));
++            assert_eq!(sock_128_large.bind(LOCAL_PORT), Ok(()));
++            for seq in 0..500u32 {
++                let p = numbered_payload(seq, 128);
++                sock_128_large.process(cx, PacketMeta::default(), &ip_128, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock_128_large.rx_buffer_used(), 409 * (128 + OVERHEAD));
++            assert_eq!(sock_128_large.recv_queue(), 409 * 128);
++            let mut received = 0u32;
++            while let Ok(seq) = sock_128_large.recv_with(|data, _| {
++                assert_eq!(data.len(), 128);
++                u32::from_be_bytes(data[..4].try_into().unwrap())
++            }) {
++                assert_eq!(seq, received);
++                received += 1;
++            }
++            assert_eq!(received, 409);
++            assert_eq!(sock_128_large.rx_buffer_used(), 0);
++            assert_eq!(sock_128_large.rx_queue_capacity(), 0);
++
++            // 1024 B packets: cost = 1536 B.
++            // 8 KiB tier (16384 B) -> 10 packets (10240 B); 128 KiB tier (262144 B) -> 170 packets (174080 B).
++            let mut sock_1k_small = Socket::new_budgeted(16384, OVERHEAD, buffer(0));
++            let mut sock_1k_large = Socket::new_budgeted(262144, OVERHEAD, buffer(0));
++            assert_eq!(sock_1k_small.bind(LOCAL_PORT), Ok(()));
++            assert_eq!(sock_1k_large.bind(LOCAL_PORT), Ok(()));
++            let ip_1k = remote_ip_repr_with_len(1024);
++            for seq in 0..200u32 {
++                let p = numbered_payload(seq, 1024);
++                sock_1k_small.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++                sock_1k_large.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock_1k_small.rx_buffer_used(), 10 * (1024 + OVERHEAD));
++            assert_eq!(sock_1k_small.recv_queue(), 10 * 1024);
++            assert_eq!(sock_1k_large.rx_buffer_used(), 170 * (1024 + OVERHEAD));
++            assert_eq!(sock_1k_large.recv_queue(), 170 * 1024);
++        }
++    }
++
++    #[cfg(feature = "alloc")]
++    #[test]
++    fn test_dynamic_rx_empty_queue_admits_single_large_packet_then_rejects() {
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++            const OVERHEAD: usize = 512;
++
++            let mut sock = Socket::new_budgeted(16384, OVERHEAD, buffer(0));
++            assert_eq!(sock.bind(LOCAL_PORT), Ok(()));
++
++            let big = numbered_payload(7, 65507);
++            let ip_big = remote_ip_repr_with_len(big.len());
++            sock.process(cx, PacketMeta::default(), &ip_big, &REMOTE_UDP_REPR, &big);
++            assert!(sock.can_recv());
++            assert_eq!(sock.recv_queue(), 65507);
++            assert_eq!(sock.rx_buffer_used(), 65507 + OVERHEAD);
++
++            // Any second packet (even 0 B) must be rejected while over budget.
++            let ip_zero = remote_ip_repr_with_len(0);
++            sock.process(cx, PacketMeta::default(), &ip_zero, &REMOTE_UDP_REPR, &[]);
++            let small = numbered_payload(8, 16);
++            let ip_small = remote_ip_repr_with_len(small.len());
++            sock.process(
++                cx,
++                PacketMeta::default(),
++                &ip_small,
++                &REMOTE_UDP_REPR,
++                &small,
++            );
++            assert_eq!(sock.recv_queue(), 65507);
++            assert_eq!(sock.rx_buffer_used(), 65507 + OVERHEAD);
++
++            sock.recv_with(|data, meta| {
++                assert_eq!(data, big.as_slice());
++                assert_eq!(meta, remote_metadata_with_local());
++            })
++            .unwrap();
++            assert!(!sock.can_recv());
++            assert_eq!(sock.rx_buffer_used(), 0);
++            assert_eq!(sock.recv_queue(), 0);
++            assert_eq!(sock.rx_queue_capacity(), 0);
++
++            // After draining, normal budget enforcement resumes.
++            sock.process(
++                cx,
++                PacketMeta::default(),
++                &ip_small,
++                &REMOTE_UDP_REPR,
++                &small,
++            );
++            assert_eq!(sock.recv_queue(), 16);
++            assert_eq!(sock.rx_buffer_used(), 16 + OVERHEAD);
++        }
++    }
++
++    #[cfg(feature = "alloc")]
++    #[test]
++    fn test_dynamic_rx_non_destructive_shrink_and_backing_reclaim() {
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++            const OVERHEAD: usize = 512;
++
++            let mut sock = Socket::new_budgeted(262144, OVERHEAD, buffer(0));
++            assert_eq!(sock.bind(LOCAL_PORT), Ok(()));
++
++            let ip_1k = remote_ip_repr_with_len(1024);
++            for seq in 0..80u32 {
++                let p = numbered_payload(seq, 1024);
++                sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock.recv_queue(), 80 * 1024);
++            assert_eq!(sock.rx_buffer_used(), 80 * (1024 + OVERHEAD));
++            let peak_cap = sock.rx_queue_capacity();
++            assert!(peak_cap >= 80);
++
++            // Shrink budget while 80 KiB is already queued.
++            sock.set_rx_buffer_budget(16384);
++            assert_eq!(sock.rx_buffer_budget(), 16384);
++            assert_eq!(sock.recv_queue(), 80 * 1024);
++            assert_eq!(sock.rx_buffer_used(), 80 * (1024 + OVERHEAD));
++
++            // Probe packets sent while over new budget must be dropped immediately.
++            for seq in 1000..1010u32 {
++                let p = numbered_payload(seq, 1024);
++                sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock.recv_queue(), 80 * 1024);
++            assert_eq!(sock.rx_buffer_used(), 80 * (1024 + OVERHEAD));
++
++            // Drain all 80 original packets in exact FIFO order and verify step-down + empty shrink.
++            let mut saw_mid_shrink = false;
++            for expected_seq in 0..80u32 {
++                let expected = numbered_payload(expected_seq, 1024);
++                sock.recv_with(|data, meta| {
++                    assert_eq!(data, expected.as_slice());
++                    assert_eq!(meta, remote_metadata_with_local());
++                })
++                .unwrap();
++                let remaining = (79 - expected_seq) as usize;
++                if remaining == 16 && sock.rx_queue_capacity() < peak_cap {
++                    saw_mid_shrink = true;
++                }
++            }
++            assert!(
++                saw_mid_shrink,
++                "expected VecDeque backing to shrink mid-drain (peak_cap={peak_cap})"
++            );
++            assert_eq!(sock.recv_with(|_, _| ()), Err(RecvError::Exhausted));
++            assert_eq!(sock.recv_queue(), 0);
++            assert_eq!(sock.rx_buffer_used(), 0);
++            assert_eq!(sock.rx_queue_capacity(), 0);
++
++            // After draining empty, the shrunk 16384 B budget enforces 10 x 1024 B.
++            for seq in 0..80u32 {
++                let p = numbered_payload(seq, 1024);
++                sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock.recv_queue(), 10 * 1024);
++            assert_eq!(sock.rx_buffer_used(), 10 * (1024 + OVERHEAD));
++            for expected_seq in 0..10u32 {
++                let got_seq = sock
++                    .recv_with(|data, _| u32::from_be_bytes(data[..4].try_into().unwrap()))
++                    .unwrap();
++                assert_eq!(got_seq, expected_seq);
++            }
++            assert!(!sock.can_recv());
++            assert_eq!(sock.rx_queue_capacity(), 0);
++        }
++    }
++
++    #[cfg(feature = "alloc")]
++    #[test]
++    fn test_dynamic_rx_grow_preserves_queued_packets() {
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++            const OVERHEAD: usize = 512;
++
++            let mut sock = Socket::new_budgeted(16384, OVERHEAD, buffer(0));
++            assert_eq!(sock.bind(LOCAL_PORT), Ok(()));
++
++            let ip_1k = remote_ip_repr_with_len(1024);
++            for seq in 0..6u32 {
++                let p = numbered_payload(seq, 1024);
++                sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock.recv_queue(), 6 * 1024);
++
++            sock.set_rx_buffer_budget(262144);
++            assert_eq!(sock.rx_buffer_budget(), 262144);
++
++            for seq in 6..106u32 {
++                let p = numbered_payload(seq, 1024);
++                sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p);
++            }
++            assert_eq!(sock.recv_queue(), 106 * 1024);
++            assert_eq!(sock.rx_buffer_used(), 106 * (1024 + OVERHEAD));
++
++            for expected_seq in 0..106u32 {
++                let expected = numbered_payload(expected_seq, 1024);
++                sock.recv_with(|data, _| assert_eq!(data, expected.as_slice()))
++                    .unwrap();
++            }
++            assert!(!sock.can_recv());
++            assert_eq!(sock.rx_buffer_used(), 0);
++            assert_eq!(sock.rx_queue_capacity(), 0);
++        }
++    }
++
++    #[cfg(feature = "alloc")]
++    #[test]
++    fn test_dynamic_rx_recv_peek_slice_and_close() {
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++            const OVERHEAD: usize = 512;
++
++            let mut sock = Socket::new_budgeted(16384, OVERHEAD, buffer(0));
++            assert_eq!(sock.bind(LOCAL_PORT), Ok(()));
++            assert_eq!(sock.peek(), Err(RecvError::Exhausted));
++            assert_eq!(sock.recv(), Err(RecvError::Exhausted));
++            assert_eq!(sock.recv_with(|_, _| ()), Err(RecvError::Exhausted));
++
++            sock.process(
++                cx,
++                PacketMeta::default(),
++                &REMOTE_IP_REPR,
++                &REMOTE_UDP_REPR,
++                b"abcdef",
++            );
++            sock.process(
++                cx,
++                PacketMeta::default(),
++                &REMOTE_IP_REPR,
++                &REMOTE_UDP_REPR,
++                b"123456",
++            );
++            sock.process(
++                cx,
++                PacketMeta::default(),
++                &REMOTE_IP_REPR,
++                &REMOTE_UDP_REPR,
++                b"xyz999",
++            );
++
++            let initial_used = 3 * (6 + OVERHEAD);
++            assert_eq!(sock.rx_buffer_used(), initial_used);
++
++            // peek does not dequeue or decrement used_bytes.
++            assert_eq!(
++                sock.peek(),
++                Ok((&b"abcdef"[..], &remote_metadata_with_local()))
++            );
++            assert_eq!(sock.rx_buffer_used(), initial_used);
++
++            // peek_slice truncation does not dequeue.
++            let mut short = [0u8; 4];
++            assert_eq!(sock.peek_slice(&mut short), Err(RecvError::Truncated));
++            assert_eq!(sock.rx_buffer_used(), initial_used);
++
++            // recv() works on Dynamic via last_recv slot and decrements used_bytes.
++            assert_eq!(
++                sock.recv(),
++                Ok((&b"abcdef"[..], remote_metadata_with_local()))
++            );
++            assert_eq!(sock.rx_buffer_used(), 2 * (6 + OVERHEAD));
++
++            // recv_slice drops packet on truncation and frees immediately.
++            assert_eq!(sock.recv_slice(&mut short), Err(RecvError::Truncated));
++            assert_eq!(sock.rx_buffer_used(), 6 + OVERHEAD);
++
++            // Remaining packet is intact via peek + recv_slice.
++            let mut exact = [0u8; 6];
++            assert_eq!(
++                sock.peek_slice(&mut exact),
++                Ok((6, &remote_metadata_with_local()))
++            );
++            assert_eq!(&exact, b"xyz999");
++
++            // close() drops queued packets, resets used/payload/capacity, keeps budget.
++            sock.close();
++            assert!(!sock.is_open());
++            assert!(!sock.can_recv());
++            assert_eq!(sock.rx_buffer_used(), 0);
++            assert_eq!(sock.recv_queue(), 0);
++            assert_eq!(sock.rx_queue_capacity(), 0);
++            assert_eq!(sock.rx_buffer_budget(), 16384);
++        }
++    }
++
++    #[cfg(all(feature = "alloc", feature = "async"))]
++    #[test]
++    fn test_dynamic_rx_waker_not_woken_on_over_budget_drop() {
++        use alloc::sync::Arc;
++        use alloc::task::Wake;
++        use core::sync::atomic::{AtomicUsize, Ordering};
++
++        struct CountingWake(AtomicUsize);
++        impl Wake for CountingWake {
++            fn wake(self: Arc<Self>) {
++                self.0.fetch_add(1, Ordering::SeqCst);
++            }
++            fn wake_by_ref(self: &Arc<Self>) {
++                self.0.fetch_add(1, Ordering::SeqCst);
++            }
++        }
++
++        for medium in enabled_test_media() {
++            let (mut iface, _, _) = setup(medium);
++            let cx = iface.context();
++            const OVERHEAD: usize = 512;
++
++            // Budget fits exactly 1 packet of 1024 B (cost 1536 B).
++            let mut sock = Socket::new_budgeted(1536, OVERHEAD, buffer(0));
++            assert_eq!(sock.bind(LOCAL_PORT), Ok(()));
++
++            let wake_counter = Arc::new(CountingWake(AtomicUsize::new(0)));
++            let waker = Waker::from(wake_counter.clone());
++            sock.register_recv_waker(&waker);
++
++            let ip_1k = remote_ip_repr_with_len(1024);
++            let p0 = numbered_payload(0, 1024);
++            sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p0);
++            assert_eq!(wake_counter.0.load(Ordering::SeqCst), 1);
++
++            // Re-register waker and send an over-budget packet: must be dropped without waking.
++            sock.register_recv_waker(&waker);
++            let p1 = numbered_payload(1, 1024);
++            sock.process(cx, PacketMeta::default(), &ip_1k, &REMOTE_UDP_REPR, &p1);
++            assert_eq!(wake_counter.0.load(Ordering::SeqCst), 1);
++        }
++    }
+ }
+-- 
+2.34.1
+
